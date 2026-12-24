@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.IOException;
 
 import de.beimax.spacealert.mission.Mission;
+import de.beimax.spacealert.mp3.AlarmMode;
 import de.beimax.spacealert.mp3.MP3MissionExporter;
 import de.beimax.spacealert.util.Options;
 
@@ -56,6 +57,15 @@ public class Mp3Renderer implements Renderer {
 			return true;
 		}
 
+		// parse alarm mode early so invalid CLI input fails fast
+		AlarmMode alarmMode;
+		try {
+			alarmMode = AlarmMode.parse(options.backgroundAlarm);
+		} catch (IllegalArgumentException e) {
+			System.out.println("Error writing MP3 file: " + e.getMessage());
+			return true;
+		}
+
 		// check for clips directory
 		if (!options.checkForClipDirectory()) {
 			System.out.println("In order to export MP3 files, you need to download a set of MP3 files and save them in a directory named clips (or specified by --clips-folder option) in the same directory as the jar.");
@@ -67,7 +77,7 @@ public class Mp3Renderer implements Renderer {
 			System.out.println("Writing mission MP3 to " + outFile.getPath() + "...");
 		}
 
-		MP3MissionExporter exporter = new MP3MissionExporter(options.backgroundAlarm);
+		MP3MissionExporter exporter = new MP3MissionExporter(alarmMode);
 		try {
 			exporter.export(mission, outFile);
 			if (!options.silent) {
