@@ -451,9 +451,9 @@ public class MP3MissionExporter {
 
 		/**
 		 * Amplitude threshold (out of 32,767 for signed 16-bit PCM) below which leading/trailing
-		 * samples are treated as MP3 encoder/decoder priming silence (~-56 dB).
+		 * samples are treated as MP3 encoder/decoder priming silence and pre-ringing (~-36 dB).
 		 */
-		private static final int SILENCE_THRESHOLD = 50;
+		private static final int SILENCE_THRESHOLD = 500;
 
 		/**
 		 * Writes {@code targetFrames} frames of {@code clipPcm}, repeating from the start
