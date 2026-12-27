@@ -18,8 +18,7 @@
  **/
 package de.beimax.spacealert.mp3;
 
-import java.io.IOException;
-import java.util.logging.Logger;
+import java.util.Optional;
 
 /**
  * Background alarm modes played in the gaps between mission events.
@@ -28,26 +27,25 @@ public enum AlarmMode {
 	/** Cycles through red_alert_0.mp3 .. red_alert_3.mp3 (increasing intensity). */
 	NORMAL {
 		@Override
-		BackgroundTrack createTrack(ClipProvider clips) {
-			return new NormalBackgroundTrack(clips);
+		ClipSequence createSequence() {
+			return new NormalClipSequence();
 		}
 	},
 	/** Always plays red_alert_2.mp3 so the background alarm stays at one level. */
 	FIXED {
 		@Override
-		BackgroundTrack createTrack(ClipProvider clips) {
-			return new FixedBackgroundTrack(clips);
+		ClipSequence createSequence() {
+			return () -> Optional.of(FIXED_ALARM_CLIP);
 		}
 	},
 	/** Leaves silence between mission events. */
 	NONE {
 		@Override
-		BackgroundTrack createTrack(ClipProvider clips) {
-			return new SilentBackgroundTrack();
+		ClipSequence createSequence() {
+			return Optional::empty;
 		}
 	};
 
-	private static final Logger logger = Logger.getLogger("AlarmMode");
 	private static final int NORMAL_ALARM_CLIP_COUNT = 4;
 	private static final String FIXED_ALARM_CLIP = "red_alert_2.mp3";
 
@@ -72,104 +70,25 @@ public enum AlarmMode {
 	}
 
 	/**
-	 * Creates a stateful track that fills gaps between events for one mission export.
+	 * Creates a stateful sequence of background clip filenames for one mission export.
 	 */
-	abstract BackgroundTrack createTrack(ClipProvider clips);
+	abstract ClipSequence createSequence();
 
-	/** Supplies decoded stereo PCM bytes for a named clip file. */
-	interface ClipProvider {
-		byte[] getDecodedClip(String file) throws IOException;
+	/** Stateful source of background alarm clip names (empty Optional means silence). */
+	@FunctionalInterface
+	interface ClipSequence {
+		/** Returns the next alarm clip filename, or {@link Optional#empty()} for silence. */
+		Optional<String> nextClip();
 	}
 
-	/** Receives raw stereo PCM bytes or silence while filling a gap. */
-	interface AudioSink {
-		void writePcm(byte[] pcm, int offset, int length) throws IOException;
-		void writeSilence(long frames) throws IOException;
-		long bytesToFrames(int byteCount);
-		int framesToBytes(long frameCount);
-	}
-
-	/** Stateful generator for background audio between mission events. */
-	interface BackgroundTrack {
-		/**
-		 * Writes exactly {@code gapFrames} frames of background audio to {@code sink}.
-		 */
-		void writeBackground(AudioSink sink, long gapFrames) throws IOException;
-	}
-
-	private static void writeRepeatingClips(AudioSink sink, long gapFrames, ClipProvider clips, ClipNameSupplier nextClip)
-			throws IOException {
-		long remainingFrames = gapFrames;
-		while (remainingFrames > 0) {
-			String clipName = nextClip.next();
-			byte[] clipPcm;
-			try {
-				clipPcm = clips.getDecodedClip(clipName);
-			} catch (IOException e) {
-				// Match real-time playback: if an alarm clip is missing, fall back to silence
-				// rather than aborting the entire mission export.
-				logger.warning("Background sound unavailable (" + clipName + "): " + e.getMessage());
-				sink.writeSilence(remainingFrames);
-				return;
-			}
-			long clipFrames = sink.bytesToFrames(clipPcm.length);
-			if (clipFrames == 0) {
-				sink.writeSilence(remainingFrames);
-				return;
-			}
-			long framesToWrite = Math.min(remainingFrames, clipFrames);
-			sink.writePcm(clipPcm, 0, sink.framesToBytes(framesToWrite));
-			remainingFrames -= framesToWrite;
-		}
-	}
-
-	private interface ClipNameSupplier {
-		String next();
-	}
-
-	private static final class NormalBackgroundTrack implements BackgroundTrack {
-		private final ClipProvider clips;
+	private static final class NormalClipSequence implements ClipSequence {
 		private int nextAlertIndex = 0;
 
-		NormalBackgroundTrack(ClipProvider clips) {
-			this.clips = clips;
-		}
-
 		@Override
-		public void writeBackground(AudioSink sink, long gapFrames) throws IOException {
-			writeRepeatingClips(sink, gapFrames, clips, new ClipNameSupplier() {
-				@Override
-				public String next() {
-					String name = "red_alert_" + nextAlertIndex + ".mp3";
-					nextAlertIndex = (nextAlertIndex + 1) % NORMAL_ALARM_CLIP_COUNT;
-					return name;
-				}
-			});
-		}
-	}
-
-	private static final class FixedBackgroundTrack implements BackgroundTrack {
-		private final ClipProvider clips;
-
-		FixedBackgroundTrack(ClipProvider clips) {
-			this.clips = clips;
-		}
-
-		@Override
-		public void writeBackground(AudioSink sink, long gapFrames) throws IOException {
-			writeRepeatingClips(sink, gapFrames, clips, new ClipNameSupplier() {
-				@Override
-				public String next() {
-					return FIXED_ALARM_CLIP;
-				}
-			});
-		}
-	}
-
-	private static final class SilentBackgroundTrack implements BackgroundTrack {
-		@Override
-		public void writeBackground(AudioSink sink, long gapFrames) throws IOException {
-			sink.writeSilence(gapFrames);
+		public Optional<String> nextClip() {
+			String name = "red_alert_" + nextAlertIndex + ".mp3";
+			nextAlertIndex = (nextAlertIndex + 1) % NORMAL_ALARM_CLIP_COUNT;
+			return Optional.of(name);
 		}
 	}
 }

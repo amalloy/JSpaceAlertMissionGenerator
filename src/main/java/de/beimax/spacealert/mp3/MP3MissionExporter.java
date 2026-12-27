@@ -28,6 +28,7 @@ import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -50,8 +51,8 @@ import javazoom.jl.decoder.SampleBuffer;
  *
  * <p>Audio pipeline: MP3 clips on disk are decoded into raw uncompressed audio (PCM)
  * using JLayer. Those PCM clips are concatenated onto a timeline (with background alarm
- * or silence filling gaps between events) and streamed into jump3r's LAME encoder to
- * produce the final MP3 file.
+ * or silence filling gaps between events, matching MP3Player's stop/restart behavior)
+ * and streamed into jump3r's LAME encoder to produce the final MP3 file.
  */
 public class MP3MissionExporter {
 	private static final Logger logger = Logger.getLogger("MP3MissionExporter");
@@ -82,9 +83,6 @@ public class MP3MissionExporter {
 	 * 2 channels * 2 bytes/sample = 4 bytes.
 	 */
 	private static final int BYTES_PER_FRAME = CHANNELS * BYTES_PER_SAMPLE;
-
-	/** Standard MPEG-1 Layer III frame size (1152 stereo frames per compressed MP3 frame). */
-	private static final int FRAMES_PER_MP3_CHUNK = 1152;
 
 	/** Output MP3 constant bitrate (CBR) in kilobits per second. */
 	private static final int DEFAULT_BITRATE_KBPS = 128;
@@ -142,17 +140,10 @@ public class MP3MissionExporter {
 		decodedClipCache.clear();
 		ensureParentDirectoryExists(outputFile);
 
-		AlarmMode.BackgroundTrack backgroundTrack = alarmMode.createTrack(new AlarmMode.ClipProvider() {
-			@Override
-			public byte[] getDecodedClip(String file) throws IOException {
-				return loadAndDecodeClip(file);
-			}
-		});
-
 		boolean completed = false;
 		try (FileOutputStream fos = new FileOutputStream(outputFile);
 				ChunkedMp3Writer writer = new ChunkedMp3Writer(fos, bitRateKbps)) {
-			writeMissionTimeline(mission, writer, backgroundTrack);
+			writeMissionTimeline(mission, writer, alarmMode.createSequence());
 			completed = true;
 		} finally {
 			// Avoid leaving a truncated/corrupt MP3 behind if anything failed mid-export.
@@ -175,7 +166,7 @@ public class MP3MissionExporter {
 		}
 	}
 
-	private void writeMissionTimeline(Mission mission, ChunkedMp3Writer writer, AlarmMode.BackgroundTrack backgroundTrack)
+	private void writeMissionTimeline(Mission mission, ChunkedMp3Writer writer, AlarmMode.ClipSequence alarmClips)
 			throws IOException {
 		EventList events = mission.getMissionEvents();
 		if (events == null || events.getEntrySet().isEmpty()) {
@@ -187,10 +178,10 @@ public class MP3MissionExporter {
 			int eventTimeSeconds = nextEvent.getKey();
 			Event event = nextEvent.getValue();
 
-			long targetFrame = secondsToFrames(eventTimeSeconds);
-			long gapFrames = targetFrame - writer.getFramesWritten();
+			int targetFrame = secondsToFrames(eventTimeSeconds);
+			int gapFrames = targetFrame - writer.getFramesWritten();
 			if (gapFrames > 0) {
-				backgroundTrack.writeBackground(writer, gapFrames);
+				writeBackground(writer, alarmClips, gapFrames);
 			} else if (gapFrames < 0) {
 				logger.warning("Event at " + EventList.formatTime(eventTimeSeconds)
 						+ " is delayed because previous audio ran "
@@ -200,6 +191,41 @@ public class MP3MissionExporter {
 
 			writeEventClips(writer, event);
 			nextEvent = events.getNextEvent(eventTimeSeconds + 1);
+		}
+	}
+
+	private void writeBackground(ChunkedMp3Writer writer, AlarmMode.ClipSequence alarmClips, int gapFrames)
+			throws IOException {
+		int remainingFrames = gapFrames;
+		while (remainingFrames > 0) {
+			Optional<String> nextClip = alarmClips.nextClip();
+			// Java 8 does not have Optional.ifPresentOrElse, so check isPresent() directly.
+			if (!nextClip.isPresent()) {
+				writer.writeSilence(remainingFrames);
+				return;
+			}
+			String clipName = nextClip.get();
+			byte[] clipPcm;
+			try {
+				clipPcm = loadAndDecodeClip(clipName);
+			} catch (IOException e) {
+				// Match real-time playback: if an alarm clip is missing, fall back to silence
+				// rather than aborting the entire mission export.
+				logger.warning("Background sound unavailable (" + clipName + "): " + e.getMessage());
+				writer.writeSilence(remainingFrames);
+				return;
+			}
+			int clipFrames = bytesToFrames(clipPcm.length);
+			if (clipFrames == 0) {
+				// A zero-length alarm clip would repeat forever without shrinking remainingFrames,
+				// so treat it like an unavailable clip and fill the rest of the gap with silence.
+				logger.warning("Background sound is empty (" + clipName + "); filling gap with silence.");
+				writer.writeSilence(remainingFrames);
+				return;
+			}
+			int framesToWrite = Math.min(remainingFrames, clipFrames);
+			writer.writePcm(clipPcm, 0, framesToBytes(framesToWrite));
+			remainingFrames -= framesToWrite;
 		}
 	}
 
@@ -213,7 +239,7 @@ public class MP3MissionExporter {
 		for (String rawEntry : mp3List.split(",")) {
 			String entry = rawEntry.trim();
 			if (entry.isEmpty()) {
-				throw new IOException("Empty MP3 clip entry in event \"" + event + "\": " + mp3List);
+				throw new IllegalArgumentException("Empty MP3 clip entry in event \"" + event + "\": " + mp3List);
 			}
 
 			int colonIdx = entry.indexOf(':');
@@ -247,20 +273,26 @@ public class MP3MissionExporter {
 	 * @param mp3Stream input MP3 stream
 	 * @param file filename being decoded
 	 * @return decoded PCM bytes
-	 * @throws IOException if the stream cannot be decoded or uses an unexpected sample rate
+	 * @throws IOException if the stream cannot be decoded or uses an unexpected format
 	 */
 	public static byte[] decodeToPcm(InputStream mp3Stream, String file) throws IOException {
 		// JLayer's Bitstream does not implement AutoCloseable, so we close it in finally.
 		Bitstream bitstream = new Bitstream(mp3Stream);
 		Decoder decoder = new Decoder();
+		SampleBuffer outputBuffer = null;
 		ByteArrayOutputStream out = new ByteArrayOutputStream();
 		try {
 			Header header;
 			while ((header = bitstream.readFrame()) != null) {
-				// Decoder.decodeFrame always populates and returns its internal output buffer
-				// (a SampleBuffer by default) rather than returning null.
-				SampleBuffer decodedFrame = (SampleBuffer) decoder.decodeFrame(header, bitstream);
-				appendFrameAsStereoPcm(out, decodedFrame, file);
+				if (outputBuffer == null) {
+					int channels = header.mode() == Header.SINGLE_CHANNEL ? 1 : 2;
+					outputBuffer = new SampleBuffer(header.frequency(), channels);
+					// Register our SampleBuffer once so Decoder writes into it directly,
+					// avoiding a cast from Decoder.decodeFrame's abstract Obuffer return type.
+					decoder.setOutputBuffer(outputBuffer);
+				}
+				decoder.decodeFrame(header, bitstream);
+				appendFrameAsStereoPcm(out, outputBuffer, file);
 				bitstream.closeFrame();
 			}
 		} catch (BitstreamException e) {
@@ -287,9 +319,14 @@ public class MP3MissionExporter {
 					+ " (expected " + SAMPLE_RATE + " Hz)");
 		}
 
+		int sourceChannels = decodedFrame.getChannelCount();
+		if (sourceChannels != 1 && sourceChannels != 2) {
+			throw new IOException("Unsupported channel count " + sourceChannels + " in clip " + file
+					+ " (expected 1 or 2)");
+		}
+
 		short[] samples = decodedFrame.getBuffer();
 		int sampleCount = decodedFrame.getBufferLength();
-		int sourceChannels = Math.max(1, decodedFrame.getChannelCount());
 		int frameCount = sampleCount / sourceChannels;
 		if (frameCount <= 0) return;
 
@@ -298,7 +335,7 @@ public class MP3MissionExporter {
 			int firstSampleOfFrame = frameIndex * sourceChannels;
 			short leftSample = samples[firstSampleOfFrame];
 			// Mono clips only have one sample per frame; copy it to both speakers.
-			short rightSample = sourceChannels >= 2 ? samples[firstSampleOfFrame + 1] : leftSample;
+			short rightSample = sourceChannels == 2 ? samples[firstSampleOfFrame + 1] : leftSample;
 			writeStereoFrame(stereoBytes, framesToBytes(frameIndex), leftSample, rightSample);
 		}
 		out.write(stereoBytes, 0, stereoBytes.length);
@@ -319,15 +356,15 @@ public class MP3MissionExporter {
 		dst[byteOffset + 1] = (byte) ((sample >> 8) & 0xFF);
 	}
 
-	private static long secondsToFrames(int seconds) {
-		return (long) seconds * SAMPLE_RATE;
+	private static int secondsToFrames(int seconds) {
+		return seconds * SAMPLE_RATE;
 	}
 
-	private static int framesToBytes(long frames) {
-		return (int) (frames * BYTES_PER_FRAME);
+	private static int framesToBytes(int frames) {
+		return frames * BYTES_PER_FRAME;
 	}
 
-	private static long bytesToFrames(int byteCount) {
+	private static int bytesToFrames(int byteCount) {
 		return byteCount / BYTES_PER_FRAME;
 	}
 
@@ -339,14 +376,14 @@ public class MP3MissionExporter {
 	 * streams with cascading try-with-resources so {@link #close()} flushes the final
 	 * MP3 bytes before the file stream is closed.
 	 */
-	private static class ChunkedMp3Writer implements Closeable, AlarmMode.AudioSink {
+	private static class ChunkedMp3Writer implements Closeable {
 		private final LameEncoder encoder;
 		private final OutputStream out;
 		private final byte[] pcmBuffer;
 		private final byte[] mp3OutputBuffer;
 		private final byte[] silenceChunk;
 		private int pcmBufferPos;
-		private long framesWritten;
+		private int framesWritten;
 		private boolean closed;
 
 		ChunkedMp3Writer(OutputStream out, int bitRateKbps) {
@@ -357,12 +394,9 @@ public class MP3MissionExporter {
 					LameEncoder.CHANNEL_MODE_JOINT_STEREO,
 					LameEncoder.QUALITY_MIDDLE,
 					false /* VBR disabled -> constant bitrate */);
-			int minChunkBytes = framesToBytes(FRAMES_PER_MP3_CHUNK);
-			int bufferBytes = alignDownToFrameBoundary(Math.max(minChunkBytes, encoder.getPCMBufferSize()));
+			int bufferBytes = alignDownToFrameBoundary(encoder.getPCMBufferSize());
 			this.pcmBuffer = new byte[bufferBytes];
-			// LAME guarantees encoded MP3 output fits within getMP3BufferSize() for one chunk,
-			// but taking max with bufferBytes protects against unusually small library estimates.
-			this.mp3OutputBuffer = new byte[Math.max(encoder.getMP3BufferSize(), bufferBytes)];
+			this.mp3OutputBuffer = new byte[encoder.getMP3BufferSize()];
 			this.silenceChunk = new byte[bufferBytes]; // zero-initialized bytes represent silence in signed PCM
 		}
 
@@ -371,22 +405,11 @@ public class MP3MissionExporter {
 			return (byteCount / BYTES_PER_FRAME) * BYTES_PER_FRAME;
 		}
 
-		long getFramesWritten() {
+		int getFramesWritten() {
 			return framesWritten;
 		}
 
-		@Override
-		public long bytesToFrames(int byteCount) {
-			return MP3MissionExporter.bytesToFrames(byteCount);
-		}
-
-		@Override
-		public int framesToBytes(long frameCount) {
-			return MP3MissionExporter.framesToBytes(frameCount);
-		}
-
-		@Override
-		public void writePcm(byte[] src, int offset, int length) throws IOException {
+		void writePcm(byte[] src, int offset, int length) throws IOException {
 			int remaining = length;
 			int srcPos = offset;
 			while (remaining > 0) {
@@ -403,11 +426,10 @@ public class MP3MissionExporter {
 			}
 		}
 
-		@Override
-		public void writeSilence(long frames) throws IOException {
-			long remainingBytes = frames * BYTES_PER_FRAME;
+		void writeSilence(int frames) throws IOException {
+			int remainingBytes = framesToBytes(frames);
 			while (remainingBytes > 0) {
-				int chunkBytes = (int) Math.min(remainingBytes, silenceChunk.length);
+				int chunkBytes = Math.min(remainingBytes, silenceChunk.length);
 				writePcm(silenceChunk, 0, chunkBytes);
 				remainingBytes -= chunkBytes;
 			}
@@ -417,14 +439,14 @@ public class MP3MissionExporter {
 		 * Writes {@code targetFrames} frames of {@code clipPcm}, repeating from the start
 		 * if the clip is shorter than {@code targetFrames} or truncating if it is longer.
 		 */
-		void writeClipLooped(byte[] clipPcm, long targetFrames) throws IOException {
+		void writeClipLooped(byte[] clipPcm, int targetFrames) throws IOException {
 			if (clipPcm.length == 0) {
 				writeSilence(targetFrames);
 				return;
 			}
-			long remainingBytes = targetFrames * BYTES_PER_FRAME;
+			int remainingBytes = framesToBytes(targetFrames);
 			while (remainingBytes > 0) {
-				int chunkBytes = (int) Math.min(remainingBytes, clipPcm.length);
+				int chunkBytes = Math.min(remainingBytes, clipPcm.length);
 				writePcm(clipPcm, 0, chunkBytes);
 				remainingBytes -= chunkBytes;
 			}

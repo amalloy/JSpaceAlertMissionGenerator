@@ -53,7 +53,7 @@ public class Mp3Renderer implements Renderer {
 
 		// check file name/size
 		if (options.outPutfilePrefix == null || options.outPutfilePrefix.isEmpty()) {
-			System.out.println("Error writing MP3 file: file prefix is empty.");
+			System.out.println("Invalid output file prefix: file prefix is empty.");
 			return true;
 		}
 
@@ -62,7 +62,7 @@ public class Mp3Renderer implements Renderer {
 		try {
 			alarmMode = AlarmMode.parse(options.backgroundAlarm);
 		} catch (IllegalArgumentException e) {
-			System.out.println("Error writing MP3 file: " + e.getMessage());
+			System.out.println("Invalid alarm mode: " + e.getMessage());
 			return true;
 		}
 
