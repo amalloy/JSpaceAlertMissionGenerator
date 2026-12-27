@@ -42,7 +42,7 @@ public enum AlarmMode {
 	NONE {
 		@Override
 		ClipSequence createSequence() {
-			return Optional::empty;
+			return () -> Optional.empty();
 		}
 	};
 

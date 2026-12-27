@@ -285,7 +285,7 @@ public class MP3MissionExporter {
 			Header header;
 			while ((header = bitstream.readFrame()) != null) {
 				if (outputBuffer == null) {
-					int channels = header.mode() == Header.SINGLE_CHANNEL ? 1 : 2;
+					int channels = channelCountForMode(header.mode(), file);
 					outputBuffer = new SampleBuffer(header.frequency(), channels);
 					// Register our SampleBuffer once so Decoder writes into it directly,
 					// avoiding a cast from Decoder.decodeFrame's abstract Obuffer return type.
@@ -305,6 +305,20 @@ public class MP3MissionExporter {
 			} catch (BitstreamException ignored) {}
 		}
 		return out.toByteArray();
+	}
+
+	/** Maps an MP3 header channel mode to 1 (mono) or 2 (stereo), rejecting anything else. */
+	private static int channelCountForMode(int mode, String file) throws IOException {
+		switch (mode) {
+		case Header.SINGLE_CHANNEL:
+			return 1;
+		case Header.STEREO:
+		case Header.JOINT_STEREO:
+		case Header.DUAL_CHANNEL:
+			return 2;
+		default:
+			throw new IOException("Unsupported MP3 channel mode " + mode + " in clip " + file);
+		}
 	}
 
 	/**
@@ -436,20 +450,63 @@ public class MP3MissionExporter {
 		}
 
 		/**
+		 * Amplitude threshold (out of 32,767 for signed 16-bit PCM) below which leading/trailing
+		 * samples are treated as MP3 encoder/decoder priming silence (~-56 dB).
+		 */
+		private static final int SILENCE_THRESHOLD = 50;
+
+		/**
 		 * Writes {@code targetFrames} frames of {@code clipPcm}, repeating from the start
 		 * if the clip is shorter than {@code targetFrames} or truncating if it is longer.
+		 * Leading and trailing near-silence frames (from MP3 priming/padding) are trimmed
+		 * first so looped clips like {@code white_noise.mp3} play continuously without gaps.
 		 */
 		void writeClipLooped(byte[] clipPcm, int targetFrames) throws IOException {
 			if (clipPcm.length == 0) {
 				writeSilence(targetFrames);
 				return;
 			}
+			int[] bounds = findActiveByteRange(clipPcm);
+			int startByte = bounds[0];
+			int activeLength = bounds[1] - startByte;
 			int remainingBytes = framesToBytes(targetFrames);
 			while (remainingBytes > 0) {
-				int chunkBytes = Math.min(remainingBytes, clipPcm.length);
-				writePcm(clipPcm, 0, chunkBytes);
+				int chunkBytes = Math.min(remainingBytes, activeLength);
+				writePcm(clipPcm, startByte, chunkBytes);
 				remainingBytes -= chunkBytes;
 			}
+		}
+
+		/**
+		 * Returns {@code [startByte, endByte)} excluding leading/trailing frames whose left
+		 * and right samples are both within {@link #SILENCE_THRESHOLD}. Falls back to the
+		 * full range if the entire clip is quiet.
+		 */
+		private static int[] findActiveByteRange(byte[] pcm) {
+			int frameCount = bytesToFrames(pcm.length);
+			int firstActive = 0;
+			while (firstActive < frameCount && isSilentFrame(pcm, firstActive)) {
+				firstActive++;
+			}
+			if (firstActive == frameCount) {
+				return new int[] { 0, pcm.length };
+			}
+			int lastActive = frameCount - 1;
+			while (lastActive > firstActive && isSilentFrame(pcm, lastActive)) {
+				lastActive--;
+			}
+			return new int[] { framesToBytes(firstActive), framesToBytes(lastActive + 1) };
+		}
+
+		private static boolean isSilentFrame(byte[] pcm, int frameIndex) {
+			int offset = framesToBytes(frameIndex);
+			short left = readLittleEndianShort(pcm, offset);
+			short right = readLittleEndianShort(pcm, offset + BYTES_PER_SAMPLE);
+			return Math.abs(left) <= SILENCE_THRESHOLD && Math.abs(right) <= SILENCE_THRESHOLD;
+		}
+
+		private static short readLittleEndianShort(byte[] src, int byteOffset) {
+			return (short) ((src[byteOffset] & 0xFF) | (src[byteOffset + 1] << 8));
 		}
 
 		private void flushBufferedPcm() throws IOException {
