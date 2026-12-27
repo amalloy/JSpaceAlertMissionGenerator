@@ -466,36 +466,52 @@ public class MP3MissionExporter {
 				writeSilence(targetFrames);
 				return;
 			}
-			int[] bounds = findActiveByteRange(clipPcm);
-			int startByte = bounds[0];
-			int activeLength = bounds[1] - startByte;
+			FrameRange active = findActiveByteRange(clipPcm);
+			int activeLength = active.end - active.start;
+
 			int remainingBytes = framesToBytes(targetFrames);
 			while (remainingBytes > 0) {
 				int chunkBytes = Math.min(remainingBytes, activeLength);
-				writePcm(clipPcm, startByte, chunkBytes);
+				writePcm(clipPcm, active.start, chunkBytes);
 				remainingBytes -= chunkBytes;
 			}
 		}
 
 		/**
-		 * Returns {@code [startByte, endByte)} excluding leading/trailing frames whose left
-		 * and right samples are both within {@link #SILENCE_THRESHOLD}. Falls back to the
-		 * full range if the entire clip is quiet.
+		 * Byte offset range within a decoded stereo PCM buffer, using Java's half-open
+		 * {@code [start, end)} convention.
 		 */
-		private static int[] findActiveByteRange(byte[] pcm) {
+		private static final class FrameRange {
+			/** Inclusive byte offset of the first active frame. */
+			final int start;
+			/** Exclusive byte offset (the first non-active byte after the last active frame). */
+			final int end;
+
+			FrameRange(int start, int end) {
+				this.start = start;
+				this.end = end;
+			}
+		}
+
+		/**
+		 * Returns the active {@link FrameRange} excluding leading/trailing frames whose left
+		 * and right samples are both within {@link #SILENCE_THRESHOLD}. Falls back to the
+		 * full buffer range if the entire clip is quiet.
+		 */
+		private static FrameRange findActiveByteRange(byte[] pcm) {
 			int frameCount = bytesToFrames(pcm.length);
 			int firstActive = 0;
 			while (firstActive < frameCount && isSilentFrame(pcm, firstActive)) {
 				firstActive++;
 			}
 			if (firstActive == frameCount) {
-				return new int[] { 0, pcm.length };
+				return new FrameRange(0, pcm.length);
 			}
 			int lastActive = frameCount - 1;
 			while (lastActive > firstActive && isSilentFrame(pcm, lastActive)) {
 				lastActive--;
 			}
-			return new int[] { framesToBytes(firstActive), framesToBytes(lastActive + 1) };
+			return new FrameRange(framesToBytes(firstActive), framesToBytes(lastActive + 1));
 		}
 
 		private static boolean isSilentFrame(byte[] pcm, int frameIndex) {
